@@ -158,33 +158,4 @@ class LaMaModel:
         final = np.array(result_image).astype(np.float32) * alpha \
             + np.array(original_image).astype(np.float32) * (1.0 - alpha)
 
-        # 纹理移植：模型输出比原图平滑，从掩码相邻区域复制真实高频纹理
-        # （颗粒、雨丝、雾气纹理等）叠加到修复区，消除"过于平滑"的模糊感
-        orig_arr = np.array(original_image).astype(np.float32)
-        ys, xs = np.where(alpha[..., 0] > 0.05)
-        if len(ys) > 0:
-            by1, by2 = int(ys.min()), int(ys.max()) + 1
-            bx1, bx2 = int(xs.min()), int(xs.max()) + 1
-            bh, bw = by2 - by1, bx2 - bx1
-            H, W = orig_arr.shape[:2]
-
-            # 优先从掩码正下方取纹理，其次上方、右侧、左侧
-            src_box = None
-            if by2 + bh <= H:
-                src_box = (bx1, by2, bx2, by2 + bh)
-            elif by1 - bh >= 0:
-                src_box = (bx1, by1 - bh, bx2, by1)
-            elif bx2 + bw <= W:
-                src_box = (bx2, by1, bx2 + bw, by2)
-            elif bx1 - bw >= 0:
-                src_box = (bx1 - bw, by1, bx1, by2)
-
-            if src_box:
-                sx1, sy1, sx2, sy2 = src_box
-                src = original_image.crop((sx1, sy1, sx2, sy2))
-                hp_src = np.array(src).astype(np.float32) \
-                    - np.array(src.filter(ImageFilter.GaussianBlur(2))).astype(np.float32)
-                hp_src = hp_src[::-1]  # 翻转，降低与源区域的重复感
-                final[by1:by2, bx1:bx2] += hp_src * alpha[by1:by2, bx1:bx2]
-
         return Image.fromarray(np.clip(final, 0, 255).astype(np.uint8))
