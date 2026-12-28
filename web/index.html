@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AWR - AI图片去水印工具</title>
+    <link rel="stylesheet" href="/static/style.css?v=9">
+</head>
+<body>
+    <div class="app">
+        <div class="main-panel">
+            <div class="title-card">
+                <h1>AI图片去水印工具</h1>
+                <p class="subtitle">基于LaMa深度学习模型，一键去除图片水印</p>
+            </div>
+
+            <div class="canvas-scroll" id="canvasPanel" style="display: none;">
+                <canvas id="canvas"></canvas>
+            </div>
+
+            <div class="slideshow" id="slideshow" style="display: none;">
+                <div class="slide-pair">
+                    <div>
+                        <h3>原图（带水印）</h3>
+                        <img id="slideOriginal" alt="原图">
+                    </div>
+                    <div>
+                        <h3>已去除水印</h3>
+                        <img id="slideCleaned" alt="去除水印后">
+                    </div>
+                </div>
+                <p class="slide-counter" id="slideCounter"></p>
+            </div>
+        </div>
+
+        <aside class="sidebar">
+            <div class="side-card">
+                <button id="pickInputDirBtn" class="btn btn-block">选择图片目录</button>
+
+                <div class="btn-row">
+                    <button id="selectModeBtn" class="btn" disabled>框选</button>
+                    <button id="cancelSelectBtn" class="btn" disabled>取消框选</button>
+                </div>
+
+                <button id="processBtn" class="btn btn-primary" disabled>去水印</button>
+            </div>
+
+            <div class="side-card batch-result" id="batchResultSection" style="display: none;">
+                <p id="batchResultText"></p>
+                <ul id="batchFailedList"></ul>
+            </div>
+
+            <div class="side-card">
+                <button id="refreshBtn" class="btn btn-block">刷新</button>
+            </div>
+        </aside>
+    </div>
+
+    <script src="/static/script.js?v=9"></script>
+</body>
+</html>
