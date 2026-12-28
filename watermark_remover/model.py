@@ -158,4 +158,75 @@ class LaMaModel:
         final = np.array(result_image).astype(np.float32) * alpha \
             + np.array(original_image).astype(np.float32) * (1.0 - alpha)
 
+        # 颗粒还原：LaMa 填充比原图平滑，呈现"磨砂感"。
+        # 测量掩码周边环带的真实噪声强度（分块自适应，海面颗粒强、天空颗粒弱），
+        # 生成无方向性的随机颗粒按强度加回填充区——
+        # 只还原细颗粒，不复制方向性纹理，避免条纹伪影
+        final = self._add_matched_grain(final, original_image, alpha)
+
         return Image.fromarray(np.clip(final, 0, 255).astype(np.uint8))
+
+    def _add_matched_grain(self, final: np.ndarray,
+                           original_image: Image.Image,
+                           alpha: np.ndarray) -> np.ndarray:
+        """
+        按周边真实噪声水平给填充区叠加随机颗粒：
+        1. 环带 = 掩码外扩41px 与 外扩15px 之差（紧邻填充区的真实背景）
+        2. 按64px分块统计环带高频残差（原图减高斯模糊）的每通道标准差，
+          无环带覆盖的块用最近覆盖块的距离变换补齐
+        3. 生成与强度匹配的高斯颗粒，乘羽化 alpha 淡出边缘
+        """
+        import cv2
+
+        orig = np.array(original_image).astype(np.float32)
+        mask_bin = (alpha[..., 0] > 0.02).astype(np.uint8) * 255
+
+        # 高频残差：原图减去模糊版本，剩余即颗粒/噪声
+        blur = np.array(Image.fromarray(orig.astype(np.uint8))
+                        .filter(ImageFilter.GaussianBlur(2))).astype(np.float32)
+        hp = orig - blur
+
+        # 环带
+        outer = cv2.dilate(mask_bin, np.ones((41, 41), np.uint8))
+        inner = cv2.dilate(mask_bin, np.ones((15, 15), np.uint8))
+        ring = (outer > 0) & (inner == 0)
+
+        H, W = hp.shape[:2]
+        block = 64
+        gh, gw = (H + block - 1) // block, (W + block - 1) // block
+        std_grid = np.zeros((gh, gw), np.float32)
+        covered = np.zeros((gh, gw), np.uint8)
+        for gy in range(gh):
+            for gx in range(gw):
+                y0, x0 = gy * block, gx * block
+                sub = ring[y0:y0 + block, x0:x0 + block]
+                if sub.sum() < 0.3 * sub.size:
+                    continue
+                s = max(float(hp[y0:y0 + block, x0:x0 + block, c][sub].std())
+                        for c in range(3))
+                std_grid[gy, gx] = min(s, 10.0)
+                covered[gy, gx] = 1
+
+        if not covered.any():
+            return final
+
+        # 无覆盖块用相邻覆盖块的均值逐步扩散补齐
+        if not covered.all():
+            vals = np.where(covered > 0, std_grid, 0).astype(np.float32)
+            known = covered.astype(bool)
+            for _ in range(gh + gw):
+                if known.all():
+                    break
+                cnt = cv2.blur(known.astype(np.float32), (3, 3))
+                s = cv2.blur(vals, (3, 3))
+                fill = (~known) & (cnt > 0)
+                vals[fill] = s[fill] / cnt[fill]
+                known |= fill
+            std_grid = vals
+
+        std_map = cv2.resize(std_grid, (W, H), interpolation=cv2.INTER_NEAREST)
+        strength = np.clip(std_map * 0.85, 0.3, 10.0)[..., np.newaxis]
+
+        rng = np.random.default_rng()
+        noise = rng.standard_normal((H, W, 3), dtype=np.float32) * strength
+        return final + noise * alpha
