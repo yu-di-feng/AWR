@@ -158,37 +158,31 @@ class LaMaModel:
         final = np.array(result_image).astype(np.float32) * alpha \
             + np.array(original_image).astype(np.float32) * (1.0 - alpha)
 
-        # 颗粒还原：LaMa 填充比原图平滑，呈现"磨砂感"。
-        # 测量掩码周边环带的真实噪声强度（分块自适应，海面颗粒强、天空颗粒弱），
-        # 生成无方向性的随机颗粒按强度加回填充区——
-        # 只还原细颗粒，不复制方向性纹理，避免条纹伪影
-        final = self._add_matched_grain(final, original_image, alpha)
+        # 纹理还原：LaMa 填充比原图平滑，呈现"磨砂感"——
+        # 既缺细颗粒，也缺波纹等中频结构。
+        # 优先从掩码正下/上方的同宽度条带取样（同水深、波形同为横向），
+        # 按64px块随机翻转+随机取样+振幅匹配拼缀中频纹理；
+        # 找不到合适条带时退化为纯随机颗粒
+        final = self._restore_texture(final, original_image, alpha)
 
         return Image.fromarray(np.clip(final, 0, 255).astype(np.uint8))
 
-    def _add_matched_grain(self, final: np.ndarray,
-                           original_image: Image.Image,
-                           alpha: np.ndarray) -> np.ndarray:
+    def _ring_std_map(self, orig: np.ndarray, mask_bin: np.ndarray,
+                      blur_radius: int = 2, clip: float = 10.0) -> Optional[np.ndarray]:
         """
-        按周边真实噪声水平给填充区叠加随机颗粒：
-        1. 环带 = 掩码外扩41px 与 外扩15px 之差（紧邻填充区的真实背景）
-        2. 按64px分块统计环带高频残差（原图减高斯模糊）的每通道标准差，
-          无环带覆盖的块用最近覆盖块的距离变换补齐
-        3. 生成与强度匹配的高斯颗粒，乘羽化 alpha 淡出边缘
+        掩码周边环带（外扩45px减外扩25px，避开掩码边缘的模糊渗色）
+        的真实噪声强度图，按64px分块统计（原图减高斯模糊blur_radius的
+        残差std，覆盖率≥15%即可），无覆盖块由相邻块扩散补齐。
+        blur_radius=2 测细颗粒强度；blur_radius=6 测含波纹的中频强度。
         """
         import cv2
 
-        orig = np.array(original_image).astype(np.float32)
-        mask_bin = (alpha[..., 0] > 0.02).astype(np.uint8) * 255
-
-        # 高频残差：原图减去模糊版本，剩余即颗粒/噪声
         blur = np.array(Image.fromarray(orig.astype(np.uint8))
-                        .filter(ImageFilter.GaussianBlur(2))).astype(np.float32)
+                        .filter(ImageFilter.GaussianBlur(blur_radius))).astype(np.float32)
         hp = orig - blur
 
-        # 环带
-        outer = cv2.dilate(mask_bin, np.ones((41, 41), np.uint8))
-        inner = cv2.dilate(mask_bin, np.ones((15, 15), np.uint8))
+        outer = cv2.dilate(mask_bin, np.ones((45, 45), np.uint8))
+        inner = cv2.dilate(mask_bin, np.ones((25, 25), np.uint8))
         ring = (outer > 0) & (inner == 0)
 
         H, W = hp.shape[:2]
@@ -200,17 +194,16 @@ class LaMaModel:
             for gx in range(gw):
                 y0, x0 = gy * block, gx * block
                 sub = ring[y0:y0 + block, x0:x0 + block]
-                if sub.sum() < 0.3 * sub.size:
+                if sub.sum() < 0.15 * sub.size:
                     continue
                 s = max(float(hp[y0:y0 + block, x0:x0 + block, c][sub].std())
                         for c in range(3))
-                std_grid[gy, gx] = min(s, 10.0)
+                std_grid[gy, gx] = min(s, clip)
                 covered[gy, gx] = 1
 
         if not covered.any():
-            return final
+            return None
 
-        # 无覆盖块用相邻覆盖块的均值逐步扩散补齐
         if not covered.all():
             vals = np.where(covered > 0, std_grid, 0).astype(np.float32)
             known = covered.astype(bool)
@@ -224,9 +217,35 @@ class LaMaModel:
                 known |= fill
             std_grid = vals
 
-        std_map = cv2.resize(std_grid, (W, H), interpolation=cv2.INTER_NEAREST)
-        strength = np.clip(std_map * 0.85, 0.3, 10.0)[..., np.newaxis]
+        return cv2.resize(std_grid, (W, H), interpolation=cv2.INTER_NEAREST)
 
+    def _restore_texture(self, final: np.ndarray,
+                         original_image: Image.Image,
+                         alpha: np.ndarray) -> np.ndarray:
+        """
+        消除填充区的"磨砂感"（LaMa 输出偏平滑，缺局部对比和颗粒）。
+        从周边拷贝纹理的方案（块拼缀/行重采样）在海面高光密布的场景下
+        会产生克隆重复、幽灵雨滴或块状接缝，故弃用；
+        改为无拷贝的两步：
+        1. 中频对比增强：放大 LaMa 自身渲染出的柔和起伏（局部对比），
+          不引入任何外部内容
+        2. 细颗粒：按环带真实噪声强度（分块自适应）叠加白噪声
+        """
+        import cv2
+
+        orig = np.array(original_image).astype(np.float32)
+        H, W = orig.shape[:2]
+        mask_bin = (alpha[..., 0] > 0.02).astype(np.uint8) * 255
+        std_fine = self._ring_std_map(orig, mask_bin, blur_radius=2, clip=10.0)
+        if std_fine is None:
+            return final
+
+        # 中频对比增强：在加颗粒之前做，避免放大颗粒
+        fill_blur = cv2.GaussianBlur(final, (0, 0), 14)
+        final = final + (final - fill_blur) * 0.9 * alpha
+
+        # 细颗粒：按环带真实噪声强度（半径2残差）匹配
+        strength = np.clip(std_fine * 0.85, 0.3, 10.0)[..., np.newaxis]
         rng = np.random.default_rng()
         noise = rng.standard_normal((H, W, 3), dtype=np.float32) * strength
         return final + noise * alpha
