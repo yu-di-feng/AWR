@@ -297,13 +297,8 @@ async function startSlideshow(outputDir, count) {
             '/api/image-file?dir=' + encodeURIComponent(outputDir) + '&name=' + encodeURIComponent(name);
         document.getElementById('slideCounter').textContent = `第 ${idx + 1} / ${names.length} 张`;
 
-        idx += 1;
-        if (idx >= names.length) {
-            document.getElementById('slideCounter').textContent =
-                `完成，共 ${names.length} 张（可点击「框选」调整水印区域后重新处理）`;
-            slideTimer = null;
-            return;
-        }
+        // 无限循环轮播
+        idx = (idx + 1) % names.length;
         slideTimer = setTimeout(show, 3000);
     }
 
